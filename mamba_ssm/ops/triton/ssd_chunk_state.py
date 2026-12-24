@@ -83,7 +83,11 @@ def _chunk_cumsum_fwd_kernel(
     dt = tl.where((offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit), dt, 0.0)
     tl.store(dt_out_ptrs, dt, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size))
     A = tl.load(A_ptrs, mask=offs_h < nheads, other=0.0).to(tl.float32)
+    # The scan gets the decay between two tokens by subtracting float32 prefix sums, so one enormous
+    # step would swallow every later one and the head would keep what it should forget. exp(-104) is
+    # zero in float32 already: only the decay is bounded, dt itself still scales the input.
     dA = dt * A[:, None]
+    dA = tl.where(dA < -104.0, -104.0, dA)
     dA_cs = tl.cumsum(dA, axis=1)
     tl.store(dA_cs_ptrs, dA_cs, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size))
 
@@ -143,7 +147,6 @@ def _chunk_cumsum_bwd_kernel(
     ddA = tl.load(ddA_ptrs, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit), other=0.0).to(tl.float32)
     ddt_out = tl.load(ddt_out_ptrs, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit), other=0.0).to(tl.float32)
     A = tl.load(A_ptrs, mask=offs_h < nheads, other=0.0).to(tl.float32)
-    ddt = ddA * A[:, None] + ddt_out
     dt = tl.load(dt_ptrs, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit), other=0.0).to(tl.float32)
     if HAS_DT_BIAS:
         dt_bias = tl.load(dt_bias_ptr + offs_h * stride_dt_bias_head, mask=offs_h < nheads, other=0.0).to(tl.float32)
@@ -156,6 +159,10 @@ def _chunk_cumsum_bwd_kernel(
     # dt = tl.clamp(dt, dt_min, dt_max)
     dt = tl.minimum(tl.maximum(dt, dt_min), dt_max)
     dt = tl.where((offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit), dt, 0.0)
+    # Differentiate the bounded log retention. The direct input gradient
+    # ddt_out still contributes at a saturated step.
+    ddA = tl.where(dt * A[:, None] < -104.0, 0.0, ddA)
+    ddt = ddA * A[:, None] + ddt_out
     ddt = tl.where((offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit), ddt, 0.0)
     ddt = tl.where(clamp_mask, 0.0, ddt)
     if DT_SOFTPLUS:
