@@ -10,6 +10,9 @@
 > ```
 >
 > `MAMBA_XPU_NORM_GRID` (default 8) sets how many programs per Xe core the norms' backward kernels use.
+>
+> `layer.mamba.c_grad_limit = CGradLimit(1000.)` (`mamba_ssm.ops.triton.ssd_combined`) caps one Mamba2 layer's
+> gradient of C at 1000 times the median token's, per token and group, in the backward pass. Off by default.
 
 ![Mamba](assets/selection.png "Selective State Space")
 > **Mamba: Linear-Time Sequence Modeling with Selective State Spaces**\
