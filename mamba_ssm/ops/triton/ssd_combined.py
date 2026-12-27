@@ -952,13 +952,66 @@ def _save_scan_states():
     return os.environ.get("MAMBA_SAVE_SCAN_STATES", "0") == "1"
 
 
+class CGradLimit:
+    """
+    Caps the gradient of C, per token and per group, in the backward pass.  The forward pass is untouched.
+
+    At a token where C lies almost across the state, the read-out state . C cancels, the gated RMSNorm behind it divides by
+    next to nothing, and that one token's dC can outweigh the rest of the batch, with a sign that rounding decides.
+
+    The cap is ``times`` x the median token's |dC|, for every call and group on its own.  A token above it is scaled as a whole,
+    so the direction of its dC stays.  Tokens the loss never reaches (padding: dC exactly zero) do not count towards the median,
+    or give ``mask`` (batch, seqlen; True for real tokens) before the forward pass to say which count.  A group whose median is
+    below ``floor`` x the largest group's uses that value instead; without a positive finite median nothing is limited.
+
+    Usage: ``layer.mamba.c_grad_limit = CGradLimit(1000.)``; None, the default, leaves the backward as it was.
+    """
+
+    def __init__(self, times=1000.0, floor=1e-3):
+        self.times, self.floor, self.mask = times, floor, None
+        self._sums = self._largest = None
+        self.calls = 0
+
+    @torch.no_grad()
+    def __call__(self, dC):
+        """dC: (batch, seqlen, ngroups, dstate), scaled in place."""
+        size = torch.linalg.vector_norm(dC.float(), dim=-1)  # (b, l, g)
+        real = size > 0 if self.mask is None else self.mask[..., None].expand_as(size)
+        # nanmedian's value (the lower middle one) by a sort, which every backend has: what does not count goes last
+        count = real.sum((0, 1))
+        ordered = torch.where(real, size, torch.inf).flatten(0, 1).sort(0).values
+        median = ordered.gather(0, ((count - 1).clamp_min(0) // 2)[None])[0]  # (g,)
+        median = torch.where(torch.isfinite(median), median, 0.0)
+        ref = torch.maximum(median, self.floor * median.max())
+        ok = ref > 0
+        cap = torch.where(ok, self.times * ref, torch.inf)
+        scale = torch.where(size > cap, cap / size.clamp_min(1e-38), 1.0)
+        dC.copy_(dC.float() * scale[..., None])
+        # Kept on the device; read() brings them over, so a training step does not wait for them.
+        sums = torch.stack([((scale < 1) & real).sum((0, 1)).float(), count.float(), (~ok).float()])
+        largest = torch.stack([size.amax((0, 1)) / torch.where(ok, ref, 1.0), size.pow(2).sum((0, 1)).sqrt(), (size * scale).pow(2).sum((0, 1)).sqrt()])
+        self._sums = sums if self._sums is None else self._sums + sums
+        self._largest = largest if self._largest is None else torch.maximum(self._largest, largest)
+        self.calls += 1
+
+    def read(self):
+        """Per group, over the calls since the last read: the tokens limited and the tokens there were, the largest |dC| of a
+        token over the median before limiting, the largest |dC| of a call before and after, and the calls in which nothing could
+        be limited; and the number of calls.  None where there was no call."""
+        if not self.calls:
+            return None
+        (limited, tokens, unlimited), (amplification, before, after) = self._sums.tolist(), self._largest.tolist()
+        calls, self.calls, self._sums, self._largest = self.calls, 0, None, None
+        return dict(limited=limited, tokens=tokens, amplification=amplification, before=before, after=after, unlimited=unlimited, calls=calls)
+
+
 class MambaSplitConv1dScanCombinedFn(torch.autograd.Function):
 
     @staticmethod
     @custom_fwd
     def forward(ctx, zxbcdt, conv1d_weight, conv1d_bias, dt_bias, A, D, chunk_size, initial_states=None, seq_idx=None, dt_limit=(0.0, float("inf")), return_final_states=False, activation="silu",
                 rmsnorm_weight=None, rmsnorm_eps=1e-6, outproj_weight=None, outproj_bias=None, headdim=None,
-                ngroups=1, norm_before_gate=True, state_dtype=None, save_conv_out=None, save_scan_states=None):
+                ngroups=1, norm_before_gate=True, state_dtype=None, save_conv_out=None, save_scan_states=None, c_grad_limit=None):
         assert activation in [None, "silu", "swish"]
         if save_conv_out is None:
             save_conv_out = _save_conv_out()
@@ -1037,6 +1090,7 @@ class MambaSplitConv1dScanCombinedFn(torch.autograd.Function):
         ctx.headdim = headdim
         ctx.ngroups = ngroups
         ctx.state_dtype = state_dtype
+        ctx.c_grad_limit = c_grad_limit
         return out if not return_final_states else (out, final_states)
 
     @staticmethod
@@ -1108,6 +1162,9 @@ class MambaSplitConv1dScanCombinedFn(torch.autograd.Function):
             doutproj_bias = dout_og.sum(dim=(0, 1)) if outproj_bias is not None else None
         else:
             doutproj_weight, doutproj_bias = None, None
+        if ctx.c_grad_limit is not None:
+            # dC is whole here (both state contributions) and the convolution has not spread it over its neighbours yet
+            ctx.c_grad_limit(dC)
         dxBC_given_update, dweight, dbias, *_ = causal_conv1d_bwd_function(
             rearrange(ensure_stride(xBC), "b s d -> b d s"), conv1d_weight, conv1d_bias,
             # It might be okay to not run ensure_stride on dxBC, but we're not sure. So playing safe here.
@@ -1119,10 +1176,10 @@ class MambaSplitConv1dScanCombinedFn(torch.autograd.Function):
             dxBC_given.copy_(dxBC_given_update)
         else:
             dxBC_given = dxBC_given_update
-        return dzxbcdt, dweight, dbias, ddt_bias, dA, dD, None, dinitial_states, None, None, None, None, drmsnorm_weight, None, doutproj_weight, doutproj_bias, None, None, None, None, None, None
+        return dzxbcdt, dweight, dbias, ddt_bias, dA, dD, None, dinitial_states, None, None, None, None, drmsnorm_weight, None, doutproj_weight, doutproj_bias, None, None, None, None, None, None, None
 
 
-def mamba_split_conv1d_scan_combined(zxbcdt, conv1d_weight, conv1d_bias, dt_bias, A, D, chunk_size, initial_states=None, seq_idx=None, dt_limit=(0.0, float("inf")), return_final_states=False, activation="silu", rmsnorm_weight=None, rmsnorm_eps=1e-6, outproj_weight=None, outproj_bias=None, headdim=None, ngroups=1, norm_before_gate=True, state_dtype=None, save_conv_out=None, save_scan_states=None):
+def mamba_split_conv1d_scan_combined(zxbcdt, conv1d_weight, conv1d_bias, dt_bias, A, D, chunk_size, initial_states=None, seq_idx=None, dt_limit=(0.0, float("inf")), return_final_states=False, activation="silu", rmsnorm_weight=None, rmsnorm_eps=1e-6, outproj_weight=None, outproj_bias=None, headdim=None, ngroups=1, norm_before_gate=True, state_dtype=None, save_conv_out=None, save_scan_states=None, c_grad_limit=None):
     """
     Argument:
         zxbcdt: (batch, seqlen, 2 * dim + 2 * ngroups * dstate + nheads) where dim == nheads * headdim
@@ -1143,10 +1200,11 @@ def mamba_split_conv1d_scan_combined(zxbcdt, conv1d_weight, conv1d_bias, dt_bias
             there; None (the default) reads MAMBA_SAVE_CONV_OUT (see _save_conv_out).
         save_scan_states: keep the states passed between chunks for the backward instead of
             recomputing them there; None (the default) reads MAMBA_SAVE_SCAN_STATES (see _save_scan_states).
+        c_grad_limit: a CGradLimit, called on dC in the backward pass, or None
     Return:
         out: (batch, seqlen, dim)
     """
-    return MambaSplitConv1dScanCombinedFn.apply(zxbcdt, conv1d_weight, conv1d_bias, dt_bias, A, D, chunk_size, initial_states, seq_idx, dt_limit, return_final_states, activation, rmsnorm_weight, rmsnorm_eps, outproj_weight, outproj_bias, headdim, ngroups, norm_before_gate, state_dtype, save_conv_out, save_scan_states)
+    return MambaSplitConv1dScanCombinedFn.apply(zxbcdt, conv1d_weight, conv1d_bias, dt_bias, A, D, chunk_size, initial_states, seq_idx, dt_limit, return_final_states, activation, rmsnorm_weight, rmsnorm_eps, outproj_weight, outproj_bias, headdim, ngroups, norm_before_gate, state_dtype, save_conv_out, save_scan_states, c_grad_limit)
 
 
 def mamba_split_conv1d_scan_ref(zxbcdt, conv1d_weight, conv1d_bias, dt_bias, A, D, chunk_size, dt_limit=(0.0, float("inf")), activation="silu", rmsnorm_weight=None, rmsnorm_eps=1e-6, outproj_weight=None, outproj_bias=None, headdim=None, ngroups=1, norm_before_gate=True):

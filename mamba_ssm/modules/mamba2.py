@@ -90,6 +90,7 @@ class Mamba2(nn.Module, PyTorchModelHubMixin):
         self.activation = "silu"
         self.chunk_size = chunk_size
         self.use_mem_eff_path = use_mem_eff_path
+        self.c_grad_limit = None  # a CGradLimit of ops.triton.ssd_combined, or None
         self.layer_idx = layer_idx
 
         # Order: [z, x, B, C, dt]
@@ -199,6 +200,7 @@ class Mamba2(nn.Module, PyTorchModelHubMixin):
                 headdim=None if self.D_has_hdim else self.headdim,
                 ngroups=self.ngroups,
                 norm_before_gate=self.norm_before_gate,
+                c_grad_limit=self.c_grad_limit,
                 **dt_limit_kwargs,
             )
             if seqlen_og is not None:
@@ -241,6 +243,12 @@ class Mamba2(nn.Module, PyTorchModelHubMixin):
                     seq_idx=seq_idx,
                 ).transpose(1, 2)
             x, B, C = torch.split(xBC, [self.d_ssm, self.ngroups * self.d_state, self.ngroups * self.d_state], dim=-1)
+            if self.c_grad_limit is not None and C.requires_grad:
+                def limited(dC):
+                    dC = rearrange(dC, "b l (g n) -> b l g n", g=self.ngroups).clone()
+                    self.c_grad_limit(dC)
+                    return rearrange(dC, "b l g n -> b l (g n)")
+                C.register_hook(limited)
             y = mamba_chunk_scan_combined(
                 rearrange(x, "b l (h p) -> b l h p", p=self.headdim),
                 dt,
